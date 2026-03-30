@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Board v2 — Hybrid Canvas</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Toolbar -->
+    <nav id="toolbar" role="toolbar" aria-label="描画ツール">
+      <button data-tool="select" class="active" aria-label="選択ツール">
+        <svg width="20" height="20" viewBox="0 0 20 20"><path d="M4 2l12 8-6 1-2 6z" fill="currentColor"/></svg>
+      </button>
+      <button data-tool="rect" aria-label="矩形ツール">
+        <svg width="20" height="20" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+      </button>
+      <button data-tool="circle" aria-label="円ツール">
+        <svg width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+      </button>
+      <button data-tool="text" aria-label="テキストウィジェット">
+        <svg width="20" height="20" viewBox="0 0 20 20"><text x="4" y="15" font-size="14" font-weight="bold" fill="currentColor">T</text></svg>
+      </button>
+      <div style="width:1px;height:24px;background:#2a2a4a;margin:0 6px"></div>
+      <button id="stress-btn" aria-label="ストレステスト (2000ユーザー)" style="font-size:11px;width:auto;padding:0 10px;white-space:nowrap;">
+        Stress 2K
+      </button>
+      <span id="status"></span>
+    </nav>
+
+    <!-- Layer 1: WebGPU / Canvas2D rendering -->
+    <canvas id="canvas" aria-hidden="true"></canvas>
+
+    <!-- Layer 2: Accessibility overlay -->
+    <div id="a11y-layer" role="region" aria-label="ホワイトボード"></div>
+
+    <!-- Layer 3: HTML widget overlay -->
+    <div id="widget-layer"></div>
+  </div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rendering Benchmark — DOM/SVG vs WebGPU</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    :root { --bg: #0f0f1a; --panel: #1a1a2e; --border: #2a2a4a; --accent: #4a9eff; --text: #e0e0e0; }
+    body { background: var(--bg); color: var(--text); font-family: system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+
+    #controls { display: flex; align-items: center; gap: 12px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    #controls label { font-size: 13px; }
+    #controls select, #controls button { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; cursor: pointer; }
+    #controls button { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+    #controls button:disabled { opacity: 0.4; cursor: not-allowed; }
+    #results-bar { font-size: 13px; margin-left: auto; font-variant-numeric: tabular-nums; }
+
+    #bench-area { flex: 1; display: flex; position: relative; }
+    #dom-container, #gpu-container { flex: 1; position: relative; overflow: hidden; border-right: 1px solid var(--border); }
+    #gpu-container { border-right: none; }
+
+    .bench-label { position: absolute; top: 8px; left: 12px; z-index: 10; font-size: 12px; padding: 4px 10px; background: rgba(0,0,0,0.6); border-radius: 6px; pointer-events: none; }
+    .fps-display { position: absolute; top: 8px; right: 12px; z-index: 10; font-size: 18px; font-weight: 700; padding: 4px 12px; background: rgba(0,0,0,0.6); border-radius: 6px; pointer-events: none; font-variant-numeric: tabular-nums; }
+
+    /* DOM/SVG shapes */
+    #dom-viewport { position: absolute; inset: 0; will-change: transform; }
+    .svg-shape { position: absolute; }
+    .svg-shape svg { display: block; }
+
+    /* GPU canvas */
+    #gpu-canvas { width: 100%; height: 100%; display: block; }
+
+    #results-table { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 100; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px 24px; font-size: 13px; min-width: 500px; display: none; }
+    #results-table table { width: 100%; border-collapse: collapse; }
+    #results-table th, #results-table td { padding: 6px 12px; text-align: right; border-bottom: 1px solid var(--border); }
+    #results-table th { text-align: left; color: #888; }
+    #results-table td:first-child { text-align: left; font-weight: 600; }
+    .winner { color: #4ade80; }
+    .loser { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <label>Shapes:
+      <select id="shape-count">
+        <option value="100">100</option>
+        <option value="1000">1,000</option>
+        <option value="5000">5,000</option>
+        <option value="10000">10,000</option>
+        <option value="42000" selected>42,000</option>
+      </select>
+    </label>
+    <button id="run-btn">Run Benchmark (5s auto-pan)</button>
+    <span id="results-bar"></span>
+  </div>
+
+  <div id="bench-area">
+    <!-- LEFT: DOM/SVG (usketch approach) -->
+    <div id="dom-container">
+      <span class="bench-label">DOM/SVG (usketch方式)</span>
+      <span class="fps-display" id="dom-fps">-- fps</span>
+      <div id="dom-viewport"></div>
+    </div>
+
+    <!-- RIGHT: WebGPU (board-v2 approach) -->
+    <div id="gpu-container">
+      <span class="bench-label">WebGPU (board-v2方式)</span>
+      <span class="fps-display" id="gpu-fps">-- fps</span>
+      <canvas id="gpu-canvas"></canvas>
+    </div>
+  </div>
+
+  <div id="results-table">
+    <table>
+      <thead><tr><th>Metric</th><th>DOM/SVG</th><th>WebGPU</th><th>Ratio</th></tr></thead>
+      <tbody id="results-body"></tbody>
+    </table>
+  </div>
+
+  <script type="module">
+    // ── Shape Generation (shared data) ─────────────────────────
+    const PALETTE = [
+      [89,140,230], [230,102,102], [89,204,128], [242,191,64],
+      [179,115,230], [230,140,77], [102,204,217], [217,115,179],
+    ];
+
+    function generateShapes(count) {
+      const cols = 50;
+      const frameW = 500, frameH = 400, gap = 80;
+      const gridW = frameW + gap, gridH = frameH + gap;
+      const itemCols = 5, itemRows = 4, itemSize = 50;
+      const titleH = 40;
+      const igx = (frameW - itemCols * itemSize) / (itemCols + 1);
+      const igy = (frameH - titleH - itemRows * itemSize) / (itemRows + 1);
+      const userCount = Math.ceil(count / 21); // ~21 shapes per user (1 frame + 20 items)
+      const shapes = [];
+
+      for (let i = 0; i < userCount && shapes.length < count; i++) {
+        const col = i % cols, row = Math.floor(i / cols);
+        const fx = col * gridW, fy = row * gridH;
+
+        // Frame
+        shapes.push({ x: fx, y: fy, w: frameW, h: frameH, r: 12, stroke: true, ci: 0 });
+
+        // Items
+        for (let j = 0; j < itemCols * itemRows && shapes.length < count; j++) {
+          const ic = j % itemCols, ir = Math.floor(j / itemCols);
+          const ix = fx + igx + ic * (itemSize + igx);
+          const iy = fy + titleH + igy + ir * (itemSize + igy);
+          const ci = (i * 7 + j * 3) % PALETTE.length;
+          const isCircle = (i + j) % 3 === 0;
+          shapes.push({ x: ix, y: iy, w: itemSize, h: itemSize, r: isCircle ? 25 : 6, stroke: false, ci, circle: isCircle });
+        }
+      }
+      return shapes;
+    }
+
+    // ── DOM/SVG Renderer (simulating usketch) ──────────────────
+    const domViewport = document.getElementById('dom-viewport');
+    const domContainer = document.getElementById('dom-container');
+    let domElements = [];
+
+    function domClear() {
+      domViewport.innerHTML = '';
+      domElements = [];
+    }
+
+    function domPopulate(shapes) {
+      domClear();
+      const frag = document.createDocumentFragment();
+      for (const s of shapes) {
+        const div = document.createElement('div');
+        div.className = 'svg-shape';
+        div.style.cssText = `left:${s.x}px;top:${s.y}px;width:${s.w}px;height:${s.h}px;`;
+        const [r,g,b] = PALETTE[s.ci];
+        const color = `rgb(${r},${g},${b})`;
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', `0 0 ${s.w} ${s.h}`);
+        svg.setAttribute('width', s.w);
+        svg.setAttribute('height', s.h);
+        if (s.circle) {
+          const el = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
+          el.setAttribute('cx', s.w/2); el.setAttribute('cy', s.h/2);
+          el.setAttribute('rx', s.w/2); el.setAttribute('ry', s.h/2);
+          if (s.stroke) { el.setAttribute('fill', 'none'); el.setAttribute('stroke', color); el.setAttribute('stroke-width', '2'); }
+          else { el.setAttribute('fill', color); }
+          svg.appendChild(el);
+        } else {
+          const el = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+          el.setAttribute('width', s.w); el.setAttribute('height', s.h);
+          el.setAttribute('rx', s.r);
+          if (s.stroke) { el.setAttribute('fill', 'none'); el.setAttribute('stroke', color); el.setAttribute('stroke-width', '2'); }
+          else { el.setAttribute('fill', color); }
+          svg.appendChild(el);
+        }
+        div.appendChild(svg);
+        frag.appendChild(div);
+      }
+      domViewport.appendChild(frag);
+    }
+
+    function domSetCamera(x, y, zoom) {
+      domViewport.style.transform = `translate(${-x * zoom + domContainer.clientWidth/2}px, ${-y * zoom + domContainer.clientHeight/2}px) scale(${zoom})`;
+      domViewport.style.transformOrigin = '0 0';
+    }
+
+    // ── WebGPU Renderer (board-v2 approach) ────────────────────
+    const gpuCanvas = document.getElementById('gpu-canvas');
+    let gpuDevice, gpuContext, gpuFormat, gpuCameraBuf, gpuShapeBuf, gpuShapePipeline, gpuShapeBGL, gpuGridPipeline, gpuGridBG;
+    let gpuReady = false;
+
+    const SHAPE_SHADER = `
+struct Camera { offset: vec2<f32>, zoom: f32, _p: f32, viewport: vec2<f32>, _p2: vec2<f32> }
+struct Shape { pos: vec2<f32>, size: vec2<f32>, color: vec4<f32>, stype: f32, cr: f32, rot: f32, bw: f32 }
+@group(0) @binding(0) var<uniform> cam: Camera;
+@group(0) @binding(1) var<storage,read> shapes: array<Shape>;
+struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) col: vec4<f32>, @location(2) @interpolate(flat) st: u32, @location(3) cr: f32, @location(4) hs: vec2<f32>, @location(5) @interpolate(flat) bw: f32 }
+const Q=array<vec2<f32>,6>(vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));
+@vertex fn vs(@builtin(vertex_index) vi:u32,@builtin(instance_index) ii:u32)->V{let s=shapes[ii];let l=Q[vi];let aa=2.0/cam.zoom;let hw=s.size.x*0.5+aa;let hh=s.size.y*0.5+aa;let sc=vec2(l.x*hw,l.y*hh);let w=sc+s.pos;let cx=(w.x-cam.offset.x)*cam.zoom*2.0/cam.viewport.x;let cy=-(w.y-cam.offset.y)*cam.zoom*2.0/cam.viewport.y;var o:V;o.p=vec4(cx,cy,0,1);o.uv=sc;o.col=s.color;o.st=u32(s.stype);o.cr=s.cr;o.hs=s.size*0.5;o.bw=s.bw;return o;}
+@fragment fn fs(i:V)->@location(0) vec4<f32>{let p=i.uv;let hs=i.hs;var d:f32;switch i.st{case 0u:{let q=abs(p)-hs;d=max(q.x,q.y);}case 1u:{let n=p/hs;d=(length(n)-1.0)*min(hs.x,hs.y);}case 2u:{let r=i.cr;let q=abs(p)-hs+vec2(r);d=length(max(q,vec2(0)))+min(max(q.x,q.y),0)-r;}default:{d=-1.0;}}let aa=1.0/cam.zoom;var a:f32;if(i.bw>0.0){a=1.0-smoothstep(-aa,aa,abs(d)-i.bw*0.5);}else{a=1.0-smoothstep(-aa,aa,d);}if(a<0.01){discard;}return vec4(i.col.rgb*i.col.a*a,i.col.a*a);}`;
+
+    const GRID_SHADER = `
+struct Camera { offset: vec2<f32>, zoom: f32, _p: f32, viewport: vec2<f32>, _p2: vec2<f32> }
+@group(0) @binding(0) var<uniform> cam: Camera;
+struct V { @builtin(position) p: vec4<f32>, @location(0) s: vec2<f32> }
+const Q=array<vec2<f32>,6>(vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));
+@vertex fn vs(@builtin(vertex_index) vi:u32)->V{let c=Q[vi];var o:V;o.p=vec4(c,0,1);o.s=c*vec2(cam.viewport.x*0.5,cam.viewport.y*0.5);return o;}
+@fragment fn fs(i:V)->@location(0) vec4<f32>{let wx=i.s.x/cam.zoom+cam.offset.x;let wy=-i.s.y/cam.zoom+cam.offset.y;let g=50.0;let gx=abs(fract(wx/g+0.5)-0.5)*g*cam.zoom;let gy=abs(fract(wy/g+0.5)-0.5)*g*cam.zoom;let md=min(gx,gy);let ma=1.0-smoothstep(0.0,1.5,md);let mg=g*5.0;let mgx=abs(fract(wx/mg+0.5)-0.5)*mg*cam.zoom;let mgy=abs(fract(wy/mg+0.5)-0.5)*mg*cam.zoom;let mj=1.0-smoothstep(0.0,2.0,min(mgx,mgy));let a=max(ma*0.06,mj*0.14);if(a<0.003){discard;}return vec4(1,1,1,a);}`;
+
+    async function gpuInit() {
+      if (!navigator.gpu) return false;
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) return false;
+      gpuDevice = await adapter.requestDevice();
+      gpuContext = gpuCanvas.getContext('webgpu');
+      gpuFormat = navigator.gpu.getPreferredCanvasFormat();
+      gpuContext.configure({ device: gpuDevice, format: gpuFormat, alphaMode: 'premultiplied' });
+
+      gpuCameraBuf = gpuDevice.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+      // Grid
+      const gm = gpuDevice.createShaderModule({ code: GRID_SHADER });
+      const gbgl = gpuDevice.createBindGroupLayout({ entries: [{ binding: 0, visibility: 3, buffer: { type: 'uniform' } }] });
+      gpuGridPipeline = gpuDevice.createRenderPipeline({
+        layout: gpuDevice.createPipelineLayout({ bindGroupLayouts: [gbgl] }),
+        vertex: { module: gm, entryPoint: 'vs' },
+        fragment: { module: gm, entryPoint: 'fs', targets: [{ format: gpuFormat, blend: { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } } }] },
+        primitive: { topology: 'triangle-list' },
+      });
+      gpuGridBG = gpuDevice.createBindGroup({ layout: gbgl, entries: [{ binding: 0, resource: { buffer: gpuCameraBuf } }] });
+
+      // Shape
+      const sm = gpuDevice.createShaderModule({ code: SHAPE_SHADER });
+      gpuShapeBGL = gpuDevice.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: 3, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: 3, buffer: { type: 'read-only-storage' } },
+      ] });
+      gpuShapePipeline = gpuDevice.createRenderPipeline({
+        layout: gpuDevice.createPipelineLayout({ bindGroupLayouts: [gpuShapeBGL] }),
+        vertex: { module: sm, entryPoint: 'vs' },
+        fragment: { module: sm, entryPoint: 'fs', targets: [{ format: gpuFormat, blend: { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } } }] },
+        primitive: { topology: 'triangle-list' },
+      });
+      gpuReady = true;
+      return true;
+    }
+
+    let gpuShapeBufSize = 0;
+    function gpuRender(shapes, camX, camY, zoom) {
+      const dpr = devicePixelRatio;
+      const w = gpuCanvas.clientWidth, h = gpuCanvas.clientHeight;
+      gpuCanvas.width = w * dpr; gpuCanvas.height = h * dpr;
+
+      const camData = new Float32Array([camX, camY, zoom * dpr, 0, w * dpr, h * dpr, 0, 0]);
+      gpuDevice.queue.writeBuffer(gpuCameraBuf, 0, camData.buffer);
+
+      // Viewport cull
+      const halfW = w / (2 * zoom) + 300;
+      const halfH = h / (2 * zoom) + 300;
+      const visible = [];
+      for (const s of shapes) {
+        const cx = s.x + s.w / 2, cy = s.y + s.h / 2;
+        if (cx + s.w/2 < camX - halfW || cx - s.w/2 > camX + halfW || cy + s.h/2 < camY - halfH || cy - s.h/2 > camY + halfH) continue;
+        visible.push(s);
+      }
+
+      const count = visible.length;
+      const data = new Float32Array(count * 12);
+      for (let i = 0; i < count; i++) {
+        const s = visible[i];
+        const [r,g,b] = PALETTE[s.ci];
+        const type = s.circle ? 1 : (s.r > 0 && !s.stroke ? 2 : 0);
+        data.set([s.x + s.w/2, s.y + s.h/2, s.w, s.h, r/255, g/255, b/255, 1, type, s.r, 0, s.stroke ? 2 : 0], i * 12);
+      }
+
+      const needed = Math.max(data.byteLength, 48);
+      if (!gpuShapeBuf || gpuShapeBufSize < needed) {
+        gpuShapeBuf?.destroy();
+        gpuShapeBufSize = Math.max(needed, 4096);
+        gpuShapeBuf = gpuDevice.createBuffer({ size: gpuShapeBufSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      }
+      if (data.byteLength > 0) gpuDevice.queue.writeBuffer(gpuShapeBuf, 0, data.buffer);
+
+      const bg = gpuDevice.createBindGroup({ layout: gpuShapeBGL, entries: [
+        { binding: 0, resource: { buffer: gpuCameraBuf } },
+        { binding: 1, resource: { buffer: gpuShapeBuf } },
+      ] });
+
+      const enc = gpuDevice.createCommandEncoder();
+      const pass = enc.beginRenderPass({ colorAttachments: [{ view: gpuContext.getCurrentTexture().createView(), clearValue: { r: 0.059, g: 0.059, b: 0.102, a: 1 }, loadOp: 'clear', storeOp: 'store' }] });
+      pass.setPipeline(gpuGridPipeline); pass.setBindGroup(0, gpuGridBG); pass.draw(6);
+      if (count > 0) { pass.setPipeline(gpuShapePipeline); pass.setBindGroup(0, bg); pass.draw(6, count); }
+      pass.end();
+      gpuDevice.queue.submit([enc.finish()]);
+    }
+
+    // ── Benchmark Runner ───────────────────────────────────────
+    const runBtn = document.getElementById('run-btn');
+    const countSel = document.getElementById('shape-count');
+    const domFpsEl = document.getElementById('dom-fps');
+    const gpuFpsEl = document.getElementById('gpu-fps');
+    const resultsBar = document.getElementById('results-bar');
+    const resultsTable = document.getElementById('results-table');
+    const resultsBody = document.getElementById('results-body');
+
+    let running = false;
+
+    runBtn.addEventListener('click', async () => {
+      if (running) return;
+      running = true;
+      runBtn.disabled = true;
+      resultsTable.style.display = 'none';
+
+      const N = parseInt(countSel.value);
+      resultsBar.textContent = `Generating ${N.toLocaleString()} shapes...`;
+
+      await new Promise(r => setTimeout(r, 50));
+      const shapes = generateShapes(N);
+      resultsBar.textContent = `Populating DOM (${N.toLocaleString()} SVG elements)...`;
+
+      await new Promise(r => setTimeout(r, 50));
+      const t0 = performance.now();
+      domPopulate(shapes);
+      const domPopTime = performance.now() - t0;
+
+      if (!gpuReady) {
+        resultsBar.textContent = 'Initializing WebGPU...';
+        await gpuInit();
+      }
+
+      // Camera path: pan from (0,0) to (5000, 3000) over 5 seconds
+      const duration = 5000;
+      const startX = 600, startY = 400;
+      const endX = 5000, endY = 3000;
+      const zoom = 0.5;
+
+      resultsBar.textContent = `Running benchmark... (${(duration/1000).toFixed(0)}s auto-pan, ${N.toLocaleString()} shapes)`;
+
+      // Run DOM benchmark
+      const domTimes = await runPanBenchmark(duration, (t) => {
+        const cx = startX + (endX - startX) * t;
+        const cy = startY + (endY - startY) * t;
+        domSetCamera(cx, cy, zoom);
+      });
+
+      // Run GPU benchmark
+      const gpuTimes = await runPanBenchmark(duration, (t) => {
+        const cx = startX + (endX - startX) * t;
+        const cy = startY + (endY - startY) * t;
+        gpuRender(shapes, cx, cy, zoom);
+      });
+
+      // Show results
+      showResults(N, domTimes, gpuTimes, domPopTime);
+      domClear();
+      running = false;
+      runBtn.disabled = false;
+    });
+
+    function runPanBenchmark(duration, renderFn) {
+      return new Promise(resolve => {
+        const times = [];
+        const start = performance.now();
+        let lastFrame = start;
+        let fpsEl = null;
+
+        function tick() {
+          const now = performance.now();
+          const elapsed = now - start;
+          const frameTime = now - lastFrame;
+          lastFrame = now;
+
+          if (elapsed > 200) times.push(frameTime); // skip warmup
+
+          const t = Math.min(elapsed / duration, 1);
+          renderFn(t);
+
+          // Update live FPS
+          const fps = 1000 / frameTime;
+          if (renderFn.toString().includes('domSet')) {
+            domFpsEl.textContent = `${Math.round(fps)} fps`;
+          } else {
+            gpuFpsEl.textContent = `${Math.round(fps)} fps`;
+          }
+
+          if (elapsed < duration) {
+            requestAnimationFrame(tick);
+          } else {
+            resolve(times);
+          }
+        }
+        requestAnimationFrame(tick);
+      });
+    }
+
+    function showResults(N, domTimes, gpuTimes, domPopTime) {
+      const stats = (times) => {
+        if (times.length === 0) return { avg: 0, min: 0, max: 0, p99: 0, fps: 0 };
+        const sorted = [...times].sort((a, b) => a - b);
+        const avg = times.reduce((a, b) => a + b, 0) / times.length;
+        return {
+          avg,
+          min: sorted[0],
+          max: sorted[sorted.length - 1],
+          p99: sorted[Math.floor(sorted.length * 0.99)],
+          fps: 1000 / avg,
+        };
+      };
+
+      const ds = stats(domTimes);
+      const gs = stats(gpuTimes);
+
+      const rows = [
+        ['Avg FPS', ds.fps.toFixed(1), gs.fps.toFixed(1), (gs.fps / ds.fps).toFixed(1) + 'x'],
+        ['Avg Frame (ms)', ds.avg.toFixed(2), gs.avg.toFixed(2), (ds.avg / gs.avg).toFixed(1) + 'x faster'],
+        ['P99 Frame (ms)', ds.p99.toFixed(2), gs.p99.toFixed(2), (ds.p99 / gs.p99).toFixed(1) + 'x faster'],
+        ['Max Frame (ms)', ds.max.toFixed(2), gs.max.toFixed(2), ''],
+        ['Total Frames', domTimes.length, gpuTimes.length, ''],
+      ];
+
+      resultsBody.innerHTML = rows.map(([label, dv, gv, ratio]) => {
+        const dWins = parseFloat(dv) > parseFloat(gv) && label.includes('FPS');
+        const gWins = !dWins && label.includes('FPS') || (label.includes('Frame') && parseFloat(gv) < parseFloat(dv));
+        return `<tr><td>${label}</td><td class="${dWins ? 'winner' : gWins ? 'loser' : ''}">${dv}</td><td class="${gWins ? 'winner' : dWins ? 'loser' : ''}">${gv}</td><td>${ratio}</td></tr>`;
+      }).join('');
+
+      resultsTable.style.display = 'block';
+      resultsBar.textContent = `Done — ${N.toLocaleString()} shapes | DOM: ${ds.fps.toFixed(0)} fps | WebGPU: ${gs.fps.toFixed(0)} fps | WebGPU is ${(gs.fps / ds.fps).toFixed(1)}x faster`;
+    }
+
+    // Init GPU on load
+    gpuInit().then(ok => {
+      if (!ok) {
+        gpuFpsEl.textContent = 'N/A';
+        resultsBar.textContent = 'WebGPU not available — GPU benchmark will be skipped';
+      }
+    });
+  </script>
+</body>
+</html>
